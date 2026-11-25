@@ -45,13 +45,8 @@ func (s State) String() string {
 type Breaker struct {
 	mu     sync.Mutex
 	state  State
+	config Config
 	window *Window
-
-	minRequests          int
-	failureRateThreshold float64
-	baseCooldown         time.Duration
-	maxCooldown          time.Duration
-	maxProbes            int
 
 	consecutiveTrips int
 	openUntil        time.Time
@@ -60,18 +55,21 @@ type Breaker struct {
 	lastStateChange  time.Time
 }
 
-// New creates a new Breaker with default adaptive parameters.
-func New() *Breaker {
+// New creates a new Breaker configured with given config.
+func New(config Config) *Breaker {
+	config.Normalize()
+
 	return &Breaker{
-		state:                StateClosed,
-		lastStateChange:      time.Now(),
-		window:               NewWindow(10*time.Second, 10),
-		minRequests:          20,
-		failureRateThreshold: 0.5,
-		baseCooldown:         1 * time.Second,
-		maxCooldown:          30 * time.Second,
-		maxProbes:            5,
+		state:           StateClosed,
+		lastStateChange: time.Now(),
+		window:          NewWindow(config.WindowDuration, config.WindowBuckets),
+		config:          config,
 	}
+}
+
+// Default creates a new Breaker configured with default config.
+func Default() *Breaker {
+	return New(DefaultConfig())
 }
 
 // Allow determines if an outbound request should proceed.
@@ -90,7 +88,7 @@ func (b *Breaker) Allow() error {
 		return nil
 
 	case StateHalfOpen:
-		if b.inFlightProbes < b.maxProbes {
+		if b.inFlightProbes < b.config.MaxProbes {
 			b.inFlightProbes++
 			return nil
 		}
@@ -126,7 +124,7 @@ func (b *Breaker) Update(success bool) {
 		b.window.Update(success)
 		totalRequests, _, failureRate := b.window.Summary()
 
-		if totalRequests >= b.minRequests && failureRate >= b.failureRateThreshold {
+		if totalRequests >= b.config.MinRequests && failureRate >= b.config.FailureRateThreshold {
 			b.toOpen(now)
 		}
 
@@ -135,7 +133,7 @@ func (b *Breaker) Update(success bool) {
 			b.toOpen(now)
 		} else {
 			b.successfulProbes++
-			if b.successfulProbes >= b.maxProbes {
+			if b.successfulProbes >= b.config.MaxProbes {
 				b.toClosed(now)
 			}
 		}
@@ -182,8 +180,8 @@ func (b *Breaker) toOpen(now time.Time) {
 	b.window.Reset()
 
 	factor := math.Pow(2, float64(min(b.consecutiveTrips, 16)))
-	cooldown := float64(b.baseCooldown) * factor
-	backoff := min(cooldown, float64(b.maxCooldown))
+	cooldown := float64(b.config.BaseCooldown) * factor
+	backoff := min(cooldown, float64(b.config.MaxCooldown))
 	//nolint:gosec // G404: weak random generator is safe for calculating retry jitter
 	jitter := rand.Float64() * 0.25 * backoff
 
