@@ -1,31 +1,43 @@
-// Package limiter implements a concurrency limiter to protect downstream
-// services from overload and queue saturation.
+// Package limiter implements an adaptive concurrency limiter based on the gradient
+// algorithm and Little's Law to prevent latency degradation and downstream queue saturation.
 package limiter
 
 import (
 	"errors"
 	"sync"
+	"time"
 )
 
 // ErrLimitExceeded is returned when the number of concurrent in-flight requests
-// reaches or exceeds the concurrency limit.
+// reaches or exceeds the dynamically computed concurrency limit.
 var ErrLimitExceeded = errors.New("concurrency limit exceeded")
 
-// Limiter manages concurrency limits for outbound requests.
+// Limiter manages dynamic concurrency limits using measured round-trip latencies.
 type Limiter struct {
-	mu       sync.Mutex
-	limit    float64
-	inFlight int
+	mu sync.Mutex
+
+	minLimit              float64
+	maxLimit              float64
+	queueHeadroom         float64
+	smoothingFactor       float64
+	baselineResetInterval time.Duration
+
+	limit             float64
+	inFlight          int
+	baseRTT           time.Duration
+	lastBaseRTTChange time.Time
 }
 
-// New creates a new Limiter with the specified concurrency limit.
-func New(limit float64) *Limiter {
-	if limit <= 0 {
-		limit = 35.0
-	}
-
+// New creates a new Limiter with default adaptive parameters.
+func New() *Limiter {
 	return &Limiter{
-		limit: limit,
+		limit:                 35.0,
+		minLimit:              5.0,
+		maxLimit:              50.0,
+		queueHeadroom:         5.0,
+		smoothingFactor:       0.15,
+		baselineResetInterval: 5 * time.Minute,
+		lastBaseRTTChange:     time.Now(),
 	}
 }
 
@@ -53,7 +65,43 @@ func (l *Limiter) Acquire() (func(), error) {
 	return release, nil
 }
 
-// Limit returns the current concurrency capacity.
+// Update recalibrates the concurrency limit based on request latency and invocation success.
+func (l *Limiter) Update(rttSample time.Duration, success bool) {
+	if rttSample <= 0 {
+		return
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	now := time.Now()
+	var newLimit float64
+
+	if !success {
+		// Multiplicative decrease upon failure to shed load rapidly.
+		newLimit = l.limit * 0.8
+	} else {
+		// Update baseline RTT only on successful responses to prevent poisoning.
+		if now.Sub(l.lastBaseRTTChange) > l.baselineResetInterval || l.baseRTT == 0 {
+			l.baseRTT = rttSample
+			l.lastBaseRTTChange = now
+		} else if rttSample < l.baseRTT {
+			l.baseRTT = rttSample
+		}
+
+		// gradient = RTT_base / RTT_sample.
+		gradient := float64(l.baseRTT) / float64(rttSample)
+		gradient = max(0.5, min(1.0, gradient))
+		// newLimit = limit * gradient + queueHeadroom
+		newLimit = l.limit*gradient + l.queueHeadroom
+	}
+
+	// limit = (1 - smoothing) * limit + smoothing * newLimit
+	smoothedLimit := (1-l.smoothingFactor)*l.limit + l.smoothingFactor*newLimit
+	l.limit = max(l.minLimit, min(l.maxLimit, smoothedLimit))
+}
+
+// Limit returns the current calculated concurrency capacity.
 func (l *Limiter) Limit() float64 {
 	l.mu.Lock()
 	defer l.mu.Unlock()
