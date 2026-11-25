@@ -14,13 +14,8 @@ var ErrLimitExceeded = errors.New("concurrency limit exceeded")
 
 // Limiter manages dynamic concurrency limits using measured round-trip latencies.
 type Limiter struct {
-	mu sync.Mutex
-
-	minLimit              float64
-	maxLimit              float64
-	queueHeadroom         float64
-	smoothingFactor       float64
-	baselineResetInterval time.Duration
+	mu     sync.Mutex
+	config Config
 
 	limit             float64
 	inFlight          int
@@ -28,17 +23,20 @@ type Limiter struct {
 	lastBaseRTTChange time.Time
 }
 
-// New creates a new Limiter with default adaptive parameters.
-func New() *Limiter {
+// New creates a new Limiter configured with given config.
+func New(config Config) *Limiter {
+	config.Normalize()
+
 	return &Limiter{
-		limit:                 35.0,
-		minLimit:              5.0,
-		maxLimit:              50.0,
-		queueHeadroom:         5.0,
-		smoothingFactor:       0.15,
-		baselineResetInterval: 5 * time.Minute,
-		lastBaseRTTChange:     time.Now(),
+		limit:             config.InitialLimit,
+		lastBaseRTTChange: time.Now(),
+		config:            config,
 	}
+}
+
+// Default creates a new Limiter configured with default config.
+func Default() *Limiter {
+	return New(DefaultConfig())
 }
 
 // Acquire attempts to reserve an execution slot.
@@ -82,7 +80,7 @@ func (l *Limiter) Update(rttSample time.Duration, success bool) {
 		newLimit = l.limit * 0.8
 	} else {
 		// Update baseline RTT only on successful responses to prevent poisoning.
-		if now.Sub(l.lastBaseRTTChange) > l.baselineResetInterval || l.baseRTT == 0 {
+		if now.Sub(l.lastBaseRTTChange) > l.config.BaselineResetInterval || l.baseRTT == 0 {
 			l.baseRTT = rttSample
 			l.lastBaseRTTChange = now
 		} else if rttSample < l.baseRTT {
@@ -93,12 +91,12 @@ func (l *Limiter) Update(rttSample time.Duration, success bool) {
 		gradient := float64(l.baseRTT) / float64(rttSample)
 		gradient = max(0.5, min(1.0, gradient))
 		// newLimit = limit * gradient + queueHeadroom
-		newLimit = l.limit*gradient + l.queueHeadroom
+		newLimit = l.limit*gradient + l.config.QueueHeadroom
 	}
 
 	// limit = (1 - smoothing) * limit + smoothing * newLimit
-	smoothedLimit := (1-l.smoothingFactor)*l.limit + l.smoothingFactor*newLimit
-	l.limit = max(l.minLimit, min(l.maxLimit, smoothedLimit))
+	smoothedLimit := (1-l.config.SmoothingFactor)*l.limit + l.config.SmoothingFactor*newLimit
+	l.limit = max(l.config.MinLimit, min(l.config.MaxLimit, smoothedLimit))
 }
 
 // Limit returns the current calculated concurrency capacity.
