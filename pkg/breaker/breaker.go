@@ -1,24 +1,26 @@
-// Package breaker implements a three-state circuit breaker to protect
-// downstream services from cascading failures.
+// Package breaker implements an adaptive, three-state circuit breaker with
+// statistical failure tracking, exponential backoff, and trial probe rate-limiting.
 package breaker
 
 import (
 	"errors"
+	"math"
+	"math/rand/v2"
 	"sync"
 	"time"
 )
 
-// ErrCircuitOpen indicates that the circuit is currently open.
+// ErrCircuitOpen indicates that the circuit is currently open or probe capacity is exhausted.
 var ErrCircuitOpen = errors.New("circuit breaker is open")
 
 // State represents the operational state of the circuit breaker.
 type State int
 
 const (
-	// StateClosed allows requests through and monitors failures.
+	// StateClosed allows requests through and monitors failure rates.
 	StateClosed State = iota
 
-	// StateHalfOpen permits a trial request to test downstream recovery.
+	// StateHalfOpen permits a limited number of trial probes to test downstream recovery.
 	StateHalfOpen
 
 	// StateOpen sheds incoming traffic fast without reaching the network.
@@ -39,33 +41,36 @@ func (s State) String() string {
 	}
 }
 
-// Breaker coordinates state transitions and request admission based on downstream health.
+// Breaker coordinates state transitions and request admission based on downstream health telemetry.
 type Breaker struct {
-	mu    sync.Mutex
-	state State
+	mu     sync.Mutex
+	state  State
+	window *Window
 
-	failureThreshold int
-	cooldown         time.Duration
+	minRequests          int
+	failureRateThreshold float64
+	baseCooldown         time.Duration
+	maxCooldown          time.Duration
+	maxProbes            int
 
-	failures        int
-	openUntil       time.Time
-	lastStateChange time.Time
+	consecutiveTrips int
+	openUntil        time.Time
+	inFlightProbes   int
+	successfulProbes int
+	lastStateChange  time.Time
 }
 
-// New creates a new Breaker with the given consecutive failure threshold and cooldown duration.
-func New(failureThreshold int, cooldown time.Duration) *Breaker {
-	if failureThreshold <= 0 {
-		failureThreshold = 5
-	}
-	if cooldown <= 0 {
-		cooldown = 5 * time.Second
-	}
-
+// New creates a new Breaker with default adaptive parameters.
+func New() *Breaker {
 	return &Breaker{
-		state:            StateClosed,
-		failureThreshold: failureThreshold,
-		cooldown:         cooldown,
-		lastStateChange:  time.Now(),
+		state:                StateClosed,
+		lastStateChange:      time.Now(),
+		window:               NewWindow(10*time.Second, 10),
+		minRequests:          20,
+		failureRateThreshold: 0.5,
+		baseCooldown:         1 * time.Second,
+		maxCooldown:          30 * time.Second,
+		maxProbes:            5,
 	}
 }
 
@@ -81,8 +86,15 @@ func (b *Breaker) Allow() error {
 	}
 
 	switch b.state {
-	case StateClosed, StateHalfOpen:
+	case StateClosed:
 		return nil
+
+	case StateHalfOpen:
+		if b.inFlightProbes < b.maxProbes {
+			b.inFlightProbes++
+			return nil
+		}
+		return ErrCircuitOpen
 
 	case StateOpen:
 		return ErrCircuitOpen
@@ -92,7 +104,18 @@ func (b *Breaker) Allow() error {
 	}
 }
 
-// Update records the invocation outcome and transitions breaker state if thresholds are met.
+// RollbackProbe releases an allocated probe slot if the request was aborted
+// before reaching the downstream dependency (e.g., dropped by a concurrency limiter).
+func (b *Breaker) RollbackProbe() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if b.state == StateHalfOpen && b.inFlightProbes > 0 {
+		b.inFlightProbes--
+	}
+}
+
+// Update recalculates circuit metrics and transitions breaker state based on invocation outcome.
 func (b *Breaker) Update(success bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -100,20 +123,21 @@ func (b *Breaker) Update(success bool) {
 	now := time.Now()
 	switch b.state {
 	case StateClosed:
-		if !success {
-			b.failures++
-			if b.failures >= b.failureThreshold {
-				b.toOpen(now)
-			}
-		} else {
-			b.failures = 0
+		b.window.Update(success)
+		totalRequests, _, failureRate := b.window.Summary()
+
+		if totalRequests >= b.minRequests && failureRate >= b.failureRateThreshold {
+			b.toOpen(now)
 		}
 
 	case StateHalfOpen:
 		if !success {
 			b.toOpen(now)
 		} else {
-			b.toClosed(now)
+			b.successfulProbes++
+			if b.successfulProbes >= b.maxProbes {
+				b.toClosed(now)
+			}
 		}
 	}
 }
@@ -130,23 +154,39 @@ func (b *Breaker) State() State {
 	return b.state
 }
 
-// toClosed transitions the circuit to the CLOSED state and resets failure counters.
+// toClosed transitions the circuit to the CLOSED state, resetting metrics and probe counters.
 func (b *Breaker) toClosed(now time.Time) {
 	b.state = StateClosed
 	b.lastStateChange = now
-	b.failures = 0
+	b.inFlightProbes = 0
+	b.successfulProbes = 0
+	b.consecutiveTrips = 0
+	b.window.Reset()
 }
 
-// toHalfOpen transitions the circuit to the HALF-OPEN state to test downstream recovery.
+// toHalfOpen transitions the circuit to the HALF-OPEN state to begin trial probing.
 func (b *Breaker) toHalfOpen(now time.Time) {
 	b.state = StateHalfOpen
 	b.lastStateChange = now
+	b.inFlightProbes = 0
+	b.successfulProbes = 0
+	b.window.Reset()
 }
 
-// toOpen transitions the circuit to the OPEN state and sets the cooldown deadline.
+// toOpen transitions the circuit to the OPEN state and calculates the exponential backoff cooldown.
 func (b *Breaker) toOpen(now time.Time) {
 	b.state = StateOpen
 	b.lastStateChange = now
-	b.failures = 0
-	b.openUntil = now.Add(b.cooldown)
+	b.inFlightProbes = 0
+	b.successfulProbes = 0
+	b.window.Reset()
+
+	factor := math.Pow(2, float64(min(b.consecutiveTrips, 16)))
+	cooldown := float64(b.baseCooldown) * factor
+	backoff := min(cooldown, float64(b.maxCooldown))
+	//nolint:gosec // G404: weak random generator is safe for calculating retry jitter
+	jitter := rand.Float64() * 0.25 * backoff
+
+	b.openUntil = now.Add(time.Duration(backoff + jitter))
+	b.consecutiveTrips++
 }
